@@ -8,7 +8,7 @@
  *
  * Adds the Status-specific seams that DataGrid stays agnostic of:
  *   - useStatusStore wiring (single fetch on mount + Comet-driven
- *     re-fetch via `notificationClass`, listened to only while the
+ *     updates via `notificationClass`, listened to only while the
  *     grid is mounted); no pagination. The data
  *     is fully client-held, so the table runs non-lazy
  *     (`:lazy="false"`) and PrimeVue sorts rows client-side on
@@ -139,6 +139,19 @@ function clearSelection() {
   selection.value = []
 }
 
+/* DataGrid selects from copies of the rows once a column declares
+ * computeValue. Keep the store's own rows in the selection: pushed
+ * updates change those in place, and the bandwidth chart samples
+ * the selected rows. */
+function setSelection(rows: Row[]) {
+  const live = store.entries as Row[]
+  selection.value = rows.map((sel) => {
+    const k = sel[props.keyField]
+    if (k === undefined || k === null) return sel
+    return live.find((r) => r[props.keyField] === k) ?? sel
+  })
+}
+
 function toggleSelect(row: Row) {
   const k = row[props.keyField]
   if (k === undefined || k === null) return
@@ -154,8 +167,8 @@ function toggleSelect(row: Row) {
  * singleton, same breakpoint as DataGrid. */
 const isPhone = useIsPhone()
 /* Hold the store's Comet listener only while mounted. The store
- * is shared and outlives the view, so without the release every
- * notification kept refetching from any page. */
+ * is shared and outlives the view, so without the release the
+ * store kept handling every notification from any page. */
 let releaseStore: (() => void) | undefined
 onMounted(() => {
   releaseStore = store.retain()
@@ -267,7 +280,7 @@ defineExpose({ selection, clearSelection, toggleSelect })
 
     <DataGrid
       ref="dataGridRef"
-      v-model:selection="selection"
+      :selection="selection"
       bem-prefix="status-grid"
       :entries="store.entries"
       :loading="store.loading"
@@ -287,6 +300,7 @@ defineExpose({ selection, clearSelection, toggleSelect })
       :reorderable-columns="true"
       :column-actions="{ sort: true, hide: true, resetWidth: true }"
       class="status-grid"
+      @update:selection="setSelection"
       @sort="onSortChange"
       @set-sort="onSetSort"
       @column-resize-end="onColumnResizeEnd"

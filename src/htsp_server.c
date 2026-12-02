@@ -38,6 +38,7 @@
 #include "htsmsg_json.h"
 #include "string_list.h"
 #include "lang_codes.h"
+#include "input/mpegts/dvb.h"
 #if ENABLE_TIMESHIFT
 #include "timeshift.h"
 #endif
@@ -51,7 +52,9 @@
 
 static void *htsp_server, *htsp_server_2;
 
-#define HTSP_PROTO_VERSION 44
+#define HTSP_PROTO_VERSION 46
+
+#define HTSP_FILE_READ_MAX (128 * 1024 * 1024)
 
 #define HTSP_ASYNC_OFF  0x00
 #define HTSP_ASYNC_ON   0x01
@@ -109,7 +112,7 @@ typedef struct htsp_msg_q {
   TAILQ_ENTRY(htsp_msg_q) hmq_link;
   int hmq_strict_prio;      /* Serve this queue 'til it's empty */
   int hmq_length;
-  int hmq_payload;          /* Bytes of streaming payload that's enqueued */
+  int64_t hmq_payload;      /* Bytes of streaming payload that's enqueued */
   int hmq_dead;
 } htsp_msg_q_t;
 
@@ -195,7 +198,12 @@ typedef struct htsp_subscription {
 
   int hs_90khz;
 
-  int hs_queue_depth;
+  int64_t hs_queue_depth;
+
+  /* data rate of the stream (bytes/s, smoothed over the last seconds) */
+  int64_t hs_rate;
+  int64_t hs_rate_at;       /* start of the current measuring second */
+  int64_t hs_rate_bytes;    /* payload since then */
 
 #define NUM_FILTERED_STREAMS (64*8)
 
@@ -414,7 +422,7 @@ static void
 htsp_send(htsp_connection_t *htsp, htsmsg_t *m, pktbuf_t *pb,
 	  htsp_msg_q_t *hmq, int payloadsize)
 {
-  htsp_msg_t *hm = malloc(sizeof(htsp_msg_t));
+  htsp_msg_t *hm = tvh_malloc(sizeof(htsp_msg_t));
 
   hm->hm_msg = m;
   hm->hm_pb = pb;
@@ -772,10 +780,10 @@ htsp_file_open(htsp_connection_t *htsp, const char *path, int fd, dvr_entry_t *d
       return htsp_error(htsp, N_("Unable to open file"));
   }
 
-  htsp_file_t *hf = calloc(1, sizeof(htsp_file_t));
+  htsp_file_t *hf = tvh_calloc(1, sizeof(htsp_file_t));
   hf->hf_fd = fd;
   hf->hf_id = ++htsp->htsp_file_id;
-  hf->hf_path = strdup(path);
+  hf->hf_path = tvh_strdup(path);
   hf->hf_de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
 
   if (de) {
@@ -971,6 +979,7 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
   char buf[512];
   char ubuf[UUID_HEX_SIZE];
   const char *str;
+  int t;
 
   htsmsg_add_u32(out, "id", idnode_get_short_uuid(&de->de_id));
   htsmsg_add_str(out, "idStr", idnode_uuid_as_str(&de->de_id, ubuf));
@@ -1112,9 +1121,19 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
     if(!strempty(image))
       htsmsg_add_str(out, "image", htsp_image(htsp, image, buf, sizeof(buf), 34, 0));
     /* htsmsg camelcase to be compatible with other names */
-    image = de->de_fanart_image;
-    if(!strempty(image))
-      htsmsg_add_str(out, "fanartImage", htsp_image(htsp, image, buf, sizeof(buf), 34, 0));
+    image = dvr_entry_get_fanart_image(de);
+    /* Keep the JSON fanart_image lookup slot unchanged. */
+    if (strempty(image))
+      image = dvr_entry_get_typed_image(de, EPG_IMAGE_BACKDROP);
+    /* Full updates must clear cached artwork; absence means no change to
+     * clients applying partial updates. Stats-only updates skip this block. */
+    htsmsg_add_str(out, "fanartImage", strempty(image) ? "" :
+                   htsp_image(htsp, image, buf, sizeof(buf), 34, 0));
+    for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++) {
+      image = dvr_entry_get_typed_image(de, t);
+      htsmsg_add_str(out, epg_image_types[t].api, strempty(image) ? "" :
+                     htsp_image(htsp, image, buf, sizeof(buf), 34, 0));
+    }
     if (de->de_copyright_year)
       htsmsg_add_u32(out, "copyrightYear", de->de_copyright_year);
 
@@ -1325,6 +1344,7 @@ htsp_build_event
   const char *str;
   char buf[512];
   const int of = htsp->htsp_granted_access->aa_htsp_output_format;
+  int t;
 
   /* Ignore? */
   if (update && e->updated <= update) return NULL;
@@ -1433,11 +1453,19 @@ htsp_build_event
     htsmsg_add_s64(out, "firstAired", e->first_aired);
   if (e->is_new)
     htsmsg_add_u32(out, "isNew", e->is_new);
+  if (e->is_repeat)
+    htsmsg_add_u32(out, "isRepeat", e->is_repeat);
   epg_broadcast_get_epnum(e, &epnum);
   htsp_serialize_epnum(out, &epnum, NULL);
   if (!strempty(e->image))
     htsmsg_add_str(out, "image", htsp_image(htsp, e->image, buf, sizeof(buf), 34,
                                               (int64_t)e->start));
+  for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++) {
+    htsmsg_add_str(out, epg_image_types[t].api,
+                   strempty(e->typed_image[t]) ? "" :
+                   htsp_image(htsp, e->typed_image[t], buf, sizeof(buf), 34,
+                              (int64_t)e->start));
+  }
 
   if (e->channel) {
     LIST_FOREACH(de, &e->channel->ch_dvrs, de_channel_link) {
@@ -1556,6 +1584,7 @@ htsp_method_api(htsp_connection_t *htsp, htsmsg_t *in)
 
   /* Convert error */
   if (r) {
+    htsmsg_destroy(resp);
     switch (r) {
       case EPERM:
       case EACCES:
@@ -1567,6 +1596,7 @@ htsp_method_api(htsp_connection_t *htsp, htsmsg_t *in)
       default:
         htsmsg_destroy(args2);
         htsmsg_destroy(ret);
+        tvh_mutex_lock(&global_lock);
         return htsp_error(htsp, N_("Bad request"));
     }
   } else if (resp) {
@@ -1677,7 +1707,7 @@ htsp_method_async(htsp_connection_t *htsp, htsmsg_t *in)
   }
   if ((lang = htsmsg_get_str(in, "language")) != NULL) {
     if (lang[0]) {
-      htsp->htsp_language = strdup(lang);
+      htsp->htsp_language = tvh_strdup(lang);
     } else {
       free(htsp->htsp_language);
       htsp->htsp_language = NULL;
@@ -1884,7 +1914,7 @@ htsp_method_epgQuery(htsp_connection_t *htsp, htsmsg_t *in)
   if(htsmsg_get_bool_or_default(in, "mergetext", 0))
     eq.mergetext = 1;
 
-  eq.stitle = strdup(query);
+  eq.stitle = tvh_strdup(query);
 
   /* Optional */
   if(!(htsmsg_get_u32(in, "channelId", &u32))) {
@@ -1892,7 +1922,7 @@ htsp_method_epgQuery(htsp_connection_t *htsp, htsmsg_t *in)
 	  epg_query_free(&eq);
       return htsp_error(htsp, N_("Channel does not exist"));
 	} else {
-      eq.channel = strdup(idnode_uuid_as_str(&ch->ch_id, ubuf));
+      eq.channel = tvh_strdup(idnode_uuid_as_str(&ch->ch_id, ubuf));
 	}
   }
   if(!(htsmsg_get_u32(in, "tagId", &u32))) {
@@ -1900,7 +1930,7 @@ htsp_method_epgQuery(htsp_connection_t *htsp, htsmsg_t *in)
 	  epg_query_free(&eq);
       return htsp_error(htsp, N_("Channel tag does not exist"));
 	} else {
-      eq.channel_tag = strdup(idnode_uuid_as_str(&ct->ct_id, ubuf));
+      eq.channel_tag = tvh_strdup(idnode_uuid_as_str(&ct->ct_id, ubuf));
 	}
   }
   if (!htsmsg_get_u32(in, "contentType", &u32)) {
@@ -1910,7 +1940,7 @@ htsp_method_epgQuery(htsp_connection_t *htsp, htsmsg_t *in)
     eq.genre[0] = u32;
   }
   lang = htsmsg_get_str(in, "language") ?: htsp->htsp_language;
-  eq.lang = lang ? strdup(lang) : NULL;
+  eq.lang = lang ? tvh_strdup(lang) : NULL;
   full = htsmsg_get_u32_or_default(in, "full", 0);
 
   min_duration = htsmsg_get_u32_or_default(in, "minduration", 0);
@@ -2668,7 +2698,7 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
 
   /* Initialize the HTSP subscription structure */
 
-  hs = calloc(1, sizeof(htsp_subscription_t));
+  hs = tvh_calloc(1, sizeof(htsp_subscription_t));
 
   hs->hs_htsp = htsp;
   hs->hs_90khz = req90khz;
@@ -3003,8 +3033,14 @@ htsp_method_file_read(htsp_connection_t *htsp, htsmsg_t *in)
   if(hf == NULL)
     return htsp_error(htsp, N_("Invalid file"));
 
-  if(htsmsg_get_s64(in, "size", &size))
+  if(htsmsg_get_s64(in, "size", &size) || size < 0)
     return htsp_error(htsp, N_("Invalid parameters"));
+
+  if (size > HTSP_FILE_READ_MAX) {
+    tvhwarn(LS_HTSP, "%s: fileRead size %"PRId64" exceeds the limit, reading %d bytes",
+            htsp->htsp_logname, size, HTSP_FILE_READ_MAX);
+    size = HTSP_FILE_READ_MAX;
+  }
 
   fd = hf->hf_fd;
 
@@ -3286,7 +3322,7 @@ htsp_authenticate(htsp_connection_t *htsp, htsmsg_t *m)
     htsp->htsp_granted_access = rights;
 
     if (htsp->htsp_language == NULL && rights->aa_lang)
-      htsp->htsp_language = strdup(rights->aa_lang);
+      htsp->htsp_language = tvh_strdup(rights->aa_lang);
 
   } else {
 
@@ -3598,7 +3634,7 @@ htsp_serve(int fd, void **opaque, struct sockaddr_storage *source,
   htsp_init_queue(&htsp.htsp_hmq_qstatus, 1);
   htsp_init_queue(&htsp.htsp_hmq_epg, 0);
 
-  htsp.htsp_peername = strdup(buf);
+  htsp.htsp_peername = tvh_strdup(buf);
   htsp_update_logname(&htsp);
 
   htsp.htsp_fd = fd;
@@ -4175,8 +4211,10 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
   htsp_msg_t *hm;
   htsp_connection_t *htsp = hs->hs_htsp;
   int64_t ts;
-  int qlen = hs->hs_q.hmq_payload;
+  int64_t qlen = hs->hs_q.hmq_payload;
   int video = SCT_ISVIDEO(pkt->pkt_type);
+  int64_t now;
+  int64_t depth;
   size_t payloadlen;
 
   if (pkt->pkt_err)
@@ -4190,10 +4228,34 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
     return;
   }
 
+  /* The data rate of the stream: a source that delivers in bursts (IPTV, proxies)
+   * puts up to a second of it into the queue at once, which the fixed depth
+   * (500 kB: a fifth of a second of UHD) does not hold. */
+  now = getmonoclock();
+  if (hs->hs_rate_at == 0 || now - hs->hs_rate_at >= sec2mono(3)) {
+    /* the first packet, or after a pause (a new session of the source):
+     * measure anew, the idle time would dilute the rate */
+    hs->hs_rate = 0;
+    hs->hs_rate_at = now;
+    hs->hs_rate_bytes = 0;
+  }
+  hs->hs_rate_bytes += pktbuf_len(pkt->pkt_payload);
+  if (now - hs->hs_rate_at >= sec2mono(1)) {
+    int64_t r = hs->hs_rate_bytes * MONOCLOCK_RESOLUTION / (now - hs->hs_rate_at);
+    hs->hs_rate = hs->hs_rate ? (hs->hs_rate * 3 + r) / 4 : r;
+    hs->hs_rate_at = now;
+    hs->hs_rate_bytes = 0;
+  }
+
+  /* the queue depth asked for, at least one and a half seconds of the stream */
+  depth = hs->hs_queue_depth;
+  if (hs->hs_rate * 3 / 2 > depth)
+    depth = hs->hs_rate * 3 / 2;
+
   if(video &&
-     ((qlen > hs->hs_queue_depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
-      (qlen > hs->hs_queue_depth * 2 && pkt->v.pkt_frametype == PKT_P_FRAME) ||
-      (qlen > hs->hs_queue_depth * 3))) {
+     ((qlen > depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
+      (qlen > depth * 2 && pkt->v.pkt_frametype == PKT_P_FRAME) ||
+      (qlen > depth * 3))) {
 
     hs->hs_dropstats[pkt->v.pkt_frametype]++;
 
@@ -4335,9 +4397,29 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
     if(ssc->es_lang[0])
       htsmsg_add_str(c, "language", ssc->es_lang);
 
+    /* DVB stream identifier: e.g. HbbTV selects components by it */
+    if(ssc->es_component_tag_set)
+      htsmsg_add_u32(c, "component_tag", ssc->es_component_tag);
+
     if(ssc->es_type == SCT_DVBSUB) {
       htsmsg_add_u32(c, "composition_id", ssc->es_composition_id);
       htsmsg_add_u32(c, "ancillary_id", ssc->es_ancillary_id);
+      /* subtitling descriptor: 0x10.. normal, 0x20.. hard of hearing */
+      if(ssc->es_subtitle_type)
+        htsmsg_add_u32(c, "subtitling_type", ssc->es_subtitle_type);
+    }
+
+    /* the full teletext: its initial page (e.g. 100) */
+    if(ssc->es_type == SCT_TELETEXT && ssc->es_teletext_initial_page)
+      htsmsg_add_u32(c, "teletext_initial_page", ssc->es_teletext_initial_page);
+
+    /* teletext subtitles: the page (e.g. 777) and the teletext type
+     * (2 subtitle page, 5 for the hearing impaired) */
+    if(ssc->es_type == SCT_TEXTSUB) {
+      if(ssc->es_pid >= DVB_TELETEXT_BASE)
+        htsmsg_add_u32(c, "teletext_page", ssc->es_pid - DVB_TELETEXT_BASE);
+      if(ssc->es_subtitle_type)
+        htsmsg_add_u32(c, "teletext_type", ssc->es_subtitle_type);
     }
 
     if(SCT_ISVIDEO(ssc->es_type)) {
@@ -4357,6 +4439,10 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
     if (SCT_ISAUDIO(ssc->es_type))
     {
       htsmsg_add_u32(c, "audio_type", ssc->es_audio_type);
+      /* supplementary audio to be mixed with the main audio (e.g. a
+       * receiver-mix audio description), not for playing alone */
+      if (ssc->es_receiver_mix)
+        htsmsg_add_u32(c, "receiver_mix", 1);
       if (ssc->es_audio_version)
         htsmsg_add_u32(c, "audio_version", ssc->es_audio_version);
       if (ssc->es_channels)

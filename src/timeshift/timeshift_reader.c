@@ -214,7 +214,7 @@ static ssize_t _read_msg ( timeshift_file_t *tsf, int fd, streaming_message_t **
     case SMT_SIGNAL_STATUS:
     case SMT_MPEGTS:
     case SMT_PACKET:
-      data = malloc(sz);
+      data = tvh_malloc(sz);
       r = _read_buf(tsf, fd, data, sz);
       if (r != sz) {
         free(data);
@@ -402,7 +402,7 @@ static int _timeshift_skip
           tsf = timeshift_filemgr_next(tsf, &end, 0);
       }
       if (!tsf)
-        tsf = tsf_last;
+        tsf = timeshift_file_get(tsf_last);
       end = -1;
     } else {
       tsf = tsf_last = timeshift_filemgr_newest(ts);
@@ -413,7 +413,7 @@ static int _timeshift_skip
           tsf = timeshift_filemgr_prev(tsf, &end, 0);
       }
       if (!tsf)
-        tsf = tsf_last;
+        tsf = timeshift_file_get(tsf_last);
       end = 1;
     }
   }
@@ -579,7 +579,7 @@ static void timeshift_status
   streaming_message_t *tsm;
   timeshift_status_t *status;
 
-  status = calloc(1, sizeof(timeshift_status_t));
+  status = tvh_calloc(1, sizeof(timeshift_status_t));
   timeshift_fill_status(ts, status, current_time);
   tsm = streaming_msg_create_data(SMT_TIMESHIFT_STATUS, status);
   streaming_target_deliver2(ts->output, tsm);

@@ -34,7 +34,7 @@ api_epg_get_list ( const char *s )
   htsmsg_t *m = NULL;
   char *r, *saveptr = NULL;
   if (s && s[0] != '\0') {
-    s = r = strdup(s);
+    s = r = tvh_strdup(s);
     r = strtok_r(r, ";", &saveptr);
     while (r) {
       while (*r != '\0' && *r <= ' ')
@@ -87,6 +87,7 @@ api_epg_entry ( epg_broadcast_t *eb, const char *lang, const access_t *perm, con
   epg_genre_t *eg;
   dvr_entry_t *de;
   char ubuf[UUID_HEX_SIZE];
+  int t;
 
   if (!ch) return NULL;
 
@@ -181,6 +182,14 @@ api_epg_entry ( epg_broadcast_t *eb, const char *lang, const access_t *perm, con
     htsmsg_add_str(m, "episodeOnscreen", buf);
 
   /* Image */
+  for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++) {
+    s = eb->typed_image[t];
+    if (!strempty(s)) {
+      s = imagecache_get_propstr_prio(s, buf, sizeof(buf), (int64_t)eb->start);
+      htsmsg_add_str(m, epg_image_types[t].api, s);
+    }
+  }
+
   s = eb->image;
   if (!strempty(s)) {
     s = imagecache_get_propstr_prio(s, buf, sizeof(buf), (int64_t)eb->start);
@@ -253,7 +262,7 @@ static void
 api_epg_filter_set_str
   ( epg_filter_str_t *f, const char *str, int comp )
 {
-  f->str = strdup(str);
+  f->str = tvh_strdup(str);
   f->comp = comp;
 }
 
@@ -366,29 +375,29 @@ api_epg_grid
 
   lang = access_get_lang(perm, htsmsg_get_str(args, "lang"));
   if (lang)
-    eq.lang = strdup(lang);
+    eq.lang = tvh_strdup(lang);
   mode = htsmsg_get_str(args, "mode");
   str = htsmsg_get_str(args, "title");
   if (str)
-    eq.stitle = strdup(str);
+    eq.stitle = tvh_strdup(str);
   eq.fulltext = htsmsg_get_bool_or_default(args, "fulltext", 0);
   eq.mergetext = htsmsg_get_bool_or_default(args, "mergetext", 0);
   eq.new_only = htsmsg_get_bool_or_default(args, "new", 0);
   str = htsmsg_get_str(args, "channel");
   if (str)
-    eq.channel = strdup(str);
+    eq.channel = tvh_strdup(str);
   str = htsmsg_get_str(args, "channelTag");
   if (str)
-    eq.channel_tag = strdup(str);
+    eq.channel_tag = tvh_strdup(str);
   str = htsmsg_get_str(args, "cat1");
   if (str)
-    eq.cat1 = strdup(str);
+    eq.cat1 = tvh_strdup(str);
   str = htsmsg_get_str(args, "cat2");
   if (str)
-    eq.cat2 = strdup(str);
+    eq.cat2 = tvh_strdup(str);
   str = htsmsg_get_str(args, "cat3");
   if (str)
-    eq.cat3 = strdup(str);
+    eq.cat3 = tvh_strdup(str);
 
   if (mode != NULL) {
       if (!strcmp(mode, "now")) {
@@ -460,7 +469,7 @@ api_epg_grid
                 HTSMSG_FOREACH(f3, z)
                   count++;
                 if (ARRAY_SIZE(eq.genre_static) > count)
-                  eq.genre = malloc(sizeof(eq.genre[0]) * count);
+                  eq.genre = tvh_malloc(sizeof(eq.genre[0]) * count);
                 else
                   eq.genre = eq.genre_static;
                 HTSMSG_FOREACH(f3, z)
@@ -582,7 +591,7 @@ api_epg_episode_sorted(const struct epg_set *set,
       if (num_entries == num_allocated) {
         num_allocated = MAX(100, num_allocated + 100);
         /* We don't expect any/many reallocs so we store physical struct instead of pointers */
-        bcast_entries = realloc(bcast_entries, num_allocated * sizeof(bcast_entry_t));
+        bcast_entries = tvh_realloc(bcast_entries, num_allocated * sizeof(bcast_entry_t));
       }
 
       new_bcast_entry.start = htsmsg_get_u32_or_default(m, "start", 0);
